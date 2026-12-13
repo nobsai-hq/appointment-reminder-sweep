@@ -69,7 +69,8 @@ See the "Tested" section in the "#7" entry of the No BS AI lead magnet log, or r
 - `node test/n8n_e2e.js` against the test copy on a fresh data folder: 29 passed, 0 failed.
 - Restart check: n8n stopped and started on the same data folder, same appointments, run again: 0 new texts (the ledger survived).
 - `DEMO=1 node test/n8n_e2e.js` against the untouched `workflow.json`: 5 passed, 0 failed.
-- `node test/page_test.js`: 30 passed, 0 failed.
+- Fresh import: `workflow.json` downloaded back from GitHub (byte-identical to this repo), imported into a new n8n 2.48.6 data folder and published untouched: `DEMO=1 node test/n8n_e2e.js` passed 5 of 5. The 15 minute Schedule Trigger then fired on its own (11:01 AM ET) and that run succeeded.
+- `node test/page_test.js`: 30 passed, 0 failed, on the local copy and on both live URLs.
 
 ## Known gap, found by the test
 
@@ -81,5 +82,5 @@ Two Run Now calls fired at the same moment each saw an empty ledger and both sen
 - A real appointment source (Google Calendar, Google Sheets, GoHighLevel, a booking tool). The workflow reads any JSON URL. Your field names go in `map`.
 - n8n Cloud, n8n versions other than 2.48.6, queue mode with several workers.
 - A hard kill of n8n between sending and recording (n8n keeps its static data only when a run ends).
-- The 15 minute Schedule Trigger over a long period (see below for what was seen).
+- The 15 minute Schedule Trigger over a long period. It was seen firing once (see Results).
 - More than 50 reminders in one sweep beyond the cap check, or appointments across a DST change in a live run (DST is covered in the logic tests only).
