@@ -1,0 +1,662 @@
+{
+  "name": "Appointment Reminder Sweep: once per window, survives re-runs and reschedules (No BS AI template)",
+  "nodes": [
+    {
+      "id": "da09cc71-4974-48fe-9a10-e80c7c52b331",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a2a352a7-29af-4818-b7d1-2e9a21b739bf",
+      "name": "Run Now",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "reminder-run",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "8cfb86d3-bce8-4f43-99ff-02ddd207024c"
+    },
+    {
+      "id": "2b078e8d-b843-4419-91ca-02ad5b99717d",
+      "name": "Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// EDIT THESE. Demo mode works with no accounts (fake appointments, fake 555 numbers, no real texts).\nconst settings = {\n  business_name: 'Demo Plumbing',          // used in the text: \"Hi Maria, this is Demo Plumbing.\"\n  callback_phone: '(555) 010-0100',        // shown in the text so people know how to change the time\n  timezone: 'America/New_York',            // IANA name. Quiet hours and \"tomorrow at 9:30 AM\" use this, never the server's zone.\n\n  demo_mode: true,                         // true = fake appointments, fake sends. Set false to use your own data and Twilio.\n\n  // Where your appointments come from: any URL that returns JSON (an array, or {appointments|events|items|data: [...]}).\n  appointments_url: '',                    // example: a Google Sheet published as JSON, your booking tool's API, a GHL calendar events endpoint\n  appointments_headers: {},                // example: { Authorization: 'Bearer xxx' }\n  map: { id: 'id', name: 'name', phone: 'phone', start: 'start', status: 'status', created: 'created_at', sms_ok: 'sms_ok' },\n                                           // your field names. Dotted paths work: 'contact.phone'\n\n  twilio_account_sid: 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', // also put it in the Twilio credential\n  from_number: '',                         // your Twilio number in E.164, like +15551234567\n\n  windows: [{ key: '24h', minutes: 1440 }, { key: '2h', minutes: 120 }], // reminders: 24 hours and 2 hours before\n  min_lead_minutes: 30,                    // no text when the appointment is closer than this\n  quiet_start_hour: 21, quiet_end_hour: 8, // no texts from 9 PM to 8 AM business time. They wait, they are not dropped.\n  skip_windows_before_booking: true,       // booked after a window opened? The booking confirmation already covered it.\n  opted_out: [],                           // numbers that replied STOP, like '+15551234567'\n  max_attempts: 3, retry_after_minutes: 10,\n  max_per_run: 50,                         // safety cap per sweep\n\n  alert_webhook_url: '',                   // Slack or Discord incoming webhook, or any URL taking a JSON POST. Empty = skip.\n  allow_test_clock: false,                 // true lets /webhook/reminder-run?now=ISO or ?plus_minutes=90 fake the clock. Leave false in production.\n};\nfunction ran(name) { try { return $(name).isExecuted; } catch (e) { return false; } }\nconst asked = ran('Run Now');\nconst q = asked ? ($('Run Now').first().json.query || {}) : {};\nlet now_ms = Date.now();\nif ((settings.demo_mode || settings.allow_test_clock) && asked) {\n  if (q.now && !isNaN(Date.parse(q.now))) now_ms = Date.parse(q.now);\n  if (q.plus_minutes && !isNaN(Number(q.plus_minutes))) now_ms += Number(q.plus_minutes) * 60000;\n}\n// demo mode is meant to run at any hour, so it ignores quiet hours\nif (settings.demo_mode) { settings.quiet_start_hour = 0; settings.quiet_end_hour = 0; }\nreturn [{ json: { settings, asked, dry: asked && (q.dry === '1' || q.dry === 'true'), now_ms } }];\n"
+      }
+    },
+    {
+      "id": "4ac7a34e-f875-4ef8-b960-d0f52f8c457a",
+      "name": "Demo Mode?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "39941445-26bc-4034-8c49-bb087ade8c15",
+              "leftValue": "={{ $json.settings.demo_mode === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ec6ebf74-9b64-4f06-85b4-12a034301b33",
+      "name": "Demo Appointments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        220
+      ],
+      "parameters": {
+        "jsCode": "// Appointment reminder sweep rules (No BS AI). MIT license.\n// Shared by the n8n Code nodes, test_logic.js, and the demo page, so all three run the same code.\n// The one rule: each appointment gets each reminder at most once, even if you re-run, restart, reschedule, or a write fails.\nconst AR = (() => {\n  const MIN = 60000;\n  const DEFAULTS = {\n    business_name: 'Demo Plumbing',\n    timezone: 'America/New_York',\n    callback_phone: '(555) 010-0100',\n    windows: [{ key: '24h', minutes: 1440 }, { key: '2h', minutes: 120 }],\n    min_lead_minutes: 30,            // never text when the appointment is closer than this\n    quiet_start_hour: 21,            // no reminders from 9 PM ...\n    quiet_end_hour: 8,               // ... until 8 AM, business time. They wait, they are not dropped.\n    skip_windows_before_booking: true, // a window that opened before the booking was made is covered by the booking confirmation\n    skip_statuses: ['cancelled', 'canceled', 'no_show', 'noshow', 'completed', 'done', 'invalid'],\n    max_attempts: 3,\n    retry_after_minutes: 10,\n    max_per_run: 50,                 // a safety cap, so a bug cannot text everyone at once\n    opted_out: [],                   // E.164 numbers that replied STOP\n    map: { id: 'id', name: 'name', phone: 'phone', start: 'start', status: 'status', created: 'created_at', sms_ok: 'sms_ok' },\n  };\n\n  function cfg(s) {\n    const c = Object.assign({}, DEFAULTS, s || {});\n    c.map = Object.assign({}, DEFAULTS.map, (s && s.map) || {});\n    c.windows = (c.windows || DEFAULTS.windows).map(w => ({ key: String(w.key), minutes: Number(w.minutes) })).filter(w => w.minutes > 0).sort((a, b) => b.minutes - a.minutes);\n    return c;\n  }\n\n  // ---- time helpers (no libraries, Intl only) ----\n  function parts(ms, tz) {\n    const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'short' });\n    const o = {};\n    for (const p of f.formatToParts(new Date(ms))) o[p.type] = p.value;\n    return { y: +o.year, mo: +o.month, d: +o.day, h: +o.hour % 24, mi: +o.minute, s: +o.second, wd: o.weekday };\n  }\n  function offsetMs(ms, tz) { const p = parts(ms, tz); return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - Math.floor(ms / 1000) * 1000; }\n  // Local wall time in a zone to a real instant. Handles DST. In the spring-forward gap it lands one hour later, like most calendars.\n  function zonedToUtc(y, mo, d, h, mi, s, tz) {\n    const guess = Date.UTC(y, mo - 1, d, h, mi, s || 0);\n    let t = guess - offsetMs(guess, tz);\n    t = guess - offsetMs(t, tz);\n    return t;\n  }\n  // Accepts ISO with Z or offset, epoch ms or seconds, or a bare \"2026-12-14 14:30\" which means business time.\n  function parseTime(v, tz) {\n    if (v === null || v === undefined || v === '') return null;\n    if (typeof v === 'number' && isFinite(v)) return v > 1e12 ? v : (v > 1e9 ? v * 1000 : null);\n    const s = String(v).trim();\n    if (/^\\d{10,13}$/.test(s)) return parseTime(Number(s), tz);\n    const m = s.match(/^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?(?:\\.\\d+)?\\s*(Z|[+-]\\d{2}:?\\d{2})?$/i);\n    if (!m) return null;\n    const [, y, mo, d, h, mi, sec, z] = m;\n    if (+mo < 1 || +mo > 12 || +d < 1 || +d > 31 || +h > 23 || +mi > 59) return null;\n    if (z) { const t = Date.parse(`${y}-${mo}-${d}T${h}:${mi}:${sec || '00'}${/^z$/i.test(z) ? 'Z' : (z.length === 5 ? z.slice(0, 3) + ':' + z.slice(3) : z)}`); return isNaN(t) ? null : t; }\n    return zonedToUtc(+y, +mo, +d, +h, +mi, +(sec || 0), tz);\n  }\n  function normPhone(v) {\n    if (v === null || v === undefined) return null;\n    const raw = String(v).trim();\n    const digits = raw.replace(/\\D/g, '');\n    if (raw.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? '+' + digits : null;\n    if (digits.length === 10) return '+1' + digits;\n    if (digits.length === 11 && digits[0] === '1') return '+' + digits;\n    return null;\n  }\n  const WRAP = ['appointments', 'events', 'items', 'data', 'results', 'rows'];\n  // n8n's HTTP node turns a JSON array into one item per row. A list of exactly one row looks like a single object,\n  // and a wrapped payload {events:[...]} is also a single object. This tells them apart.\n  function fromItems(items) {\n    const list = (items || []).filter(x => x && typeof x === 'object' && Object.keys(x).length);\n    if (list.length === 1 && WRAP.some(k => Array.isArray(list[0][k]))) return list[0];\n    return list;\n  }\n  function getPath(o, path) { if (!path) return undefined; return String(path).split('.').reduce((a, k) => (a === null || a === undefined ? undefined : a[k]), o); }\n  function rows(payload) {\n    if (Array.isArray(payload)) return payload;\n    if (payload && typeof payload === 'object') for (const k of WRAP) if (Array.isArray(payload[k])) return payload[k];\n    return [];\n  }\n  function localDay(ms, tz) { const p = parts(ms, tz); return p.y * 10000 + p.mo * 100 + p.d; }\n  function when(startMs, nowMs, tz) {\n    const f = (o) => new Intl.DateTimeFormat('en-US', Object.assign({ timeZone: tz }, o)).format(new Date(startMs));\n    const t = f({ hour: 'numeric', minute: '2-digit' });\n    const dn = localDay(startMs, tz), tn = localDay(nowMs, tz);\n    if (dn === tn) return 'today at ' + t;\n    const np = parts(nowMs, tz), nx = new Date(Date.UTC(np.y, np.mo - 1, np.d + 1));\n    if (dn === nx.getUTCFullYear() * 10000 + (nx.getUTCMonth() + 1) * 100 + nx.getUTCDate()) return 'tomorrow at ' + t;\n    return f({ weekday: 'short', month: 'short', day: 'numeric' }) + ' at ' + t;\n  }\n  function inQuiet(nowMs, c) {\n    const h = parts(nowMs, c.timezone).h, a = c.quiet_start_hour, b = c.quiet_end_hour;\n    if (a === b) return false;\n    return a > b ? (h >= a || h < b) : (h >= a && h < b);\n  }\n\n  // ---- rules ----\n  function normalize(raw, c) {\n    const m = c.map;\n    const id = getPath(raw, m.id);\n    const start = parseTime(getPath(raw, m.start), c.timezone);\n    const createdRaw = getPath(raw, m.created);\n    const smsOk = getPath(raw, m.sms_ok);\n    return {\n      id: id === undefined || id === null || id === '' ? null : String(id),\n      name: String(getPath(raw, m.name) || '').trim(),\n      phone: normPhone(getPath(raw, m.phone)),\n      phone_raw: getPath(raw, m.phone),\n      startMs: start,\n      status: String(getPath(raw, m.status) || '').trim().toLowerCase(),\n      createdMs: createdRaw ? parseTime(createdRaw, c.timezone) : null,\n      sms_ok: !(smsOk === false || /^(false|no|0|stop)$/i.test(String(smsOk))),\n    };\n  }\n  const keyOf = (a, w) => `${a.id}|${a.startMs}|${w}`;\n\n  function messageText(a, c, nowMs) {\n    const first = (a.name.split(/\\s+/)[0] || 'there');\n    return `Hi ${first}, this is ${c.business_name}. Reminder: your appointment is ${when(a.startMs, nowMs, c.timezone)}. Need to change it? Call ${c.callback_phone}. Reply STOP to opt out.`;\n  }\n\n  // plan(): decide what to send now. Pure. Returns the sends, the skips, and the new ledger with sends CLAIMED before anything is sent.\n  function plan(payload, ledgerIn, settings, nowMs) {\n    const c = cfg(settings);\n    const ledger = JSON.parse(JSON.stringify(ledgerIn || {}));\n    const out = { sends: [], skipped: [], waiting: 0, problems: [], quiet: false, counts: {} };\n    const list = rows(payload);\n    const quiet = inQuiet(nowMs, c);\n    out.quiet = quiet;\n    const optedOut = new Set((c.opted_out || []).map(normPhone).filter(Boolean));\n    const seen = new Set();\n    for (const raw of list) {\n      const a = normalize(raw, c);\n      const label = a.id || '(no id)';\n      const skip = (reason, extra) => out.skipped.push(Object.assign({ id: label, name: a.name, reason }, extra || {}));\n      if (!a.id) { skip('bad_data', { detail: 'no id' }); continue; }\n      if (a.startMs === null) { skip('bad_data', { detail: 'start time not understood' }); continue; }\n      const dupe = a.id + '|' + a.startMs;\n      if (seen.has(dupe)) { skip('duplicate_row'); continue; }\n      seen.add(dupe);\n      if (c.skip_statuses.includes(a.status)) { skip('status_' + a.status); continue; }\n      if (a.startMs - nowMs < c.min_lead_minutes * MIN) { skip(a.startMs <= nowMs ? 'already_started' : 'too_late'); continue; }\n      // windows that have opened (and are not covered by the booking itself)\n      const open = c.windows.filter(w => nowMs >= a.startMs - w.minutes * MIN);\n      const usable = open.filter(w => !(c.skip_windows_before_booking && a.createdMs && a.startMs - w.minutes * MIN < a.createdMs));\n      if (!usable.length) { out.waiting++; continue; }\n      const w = usable[usable.length - 1]; // the closest window to the appointment. One reminder, never a pile of them.\n      const key = keyOf(a, w.key);\n      const e = ledger[key];\n      if (e && e.state === 'sent') { skip('already_reminded', { window: w.key, sid: e.sid || null }); continue; }\n      if (e && e.state === 'claimed') {\n        // A claim with no result: the send may or may not have gone out. Never guess. A person checks the Twilio log.\n        if (!e.flagged) { e.flagged = true; out.problems.push({ id: a.id, name: a.name, window: w.key, kind: 'unknown_outcome', text: `Reminder for ${a.name || a.id} (${w.key} window) was started but no result was recorded. It may or may not have sent. It will NOT be sent again on its own. Check the text log, then ask for a resend if needed.` }); }\n        skip('unknown_outcome', { window: w.key }); continue;\n      }\n      if (e && e.state === 'failed') {\n        if (e.attempts >= c.max_attempts) { skip('gave_up', { window: w.key, attempts: e.attempts }); continue; }\n        if (nowMs - e.at < c.retry_after_minutes * MIN) { skip('retry_later', { window: w.key }); continue; }\n      }\n      if (e && e.state === 'blocked') { skip('blocked_' + (e.why || 'unknown'), { window: w.key }); continue; }\n      if (!a.sms_ok || (a.phone && optedOut.has(a.phone))) { skip('opted_out', { window: w.key }); continue; }\n      if (!a.phone) { skip('bad_phone', { window: w.key, detail: String(a.phone_raw || '') }); continue; }\n      if (quiet) { skip('quiet_hours', { window: w.key }); continue; }\n      if (out.sends.length >= c.max_per_run) { skip('run_cap', { window: w.key }); continue; }\n      const attempts = e && e.state === 'failed' ? e.attempts : 0;\n      ledger[key] = { state: 'claimed', at: nowMs, attempts, start: a.startMs };\n      out.sends.push({ key, id: a.id, name: a.name, to: a.phone, window: w.key, start: a.startMs, text: messageText(a, c, nowMs) });\n    }\n    out.counts = { read: list.length, to_send: out.sends.length, skipped: out.skipped.length, waiting: out.waiting };\n    return { plan: out, ledger: prune(ledger, nowMs) };\n  }\n\n  // record(): put the send results in the ledger. results[i] is the result for sends[i].\n  function record(sends, results, ledgerIn, settings, nowMs) {\n    const c = cfg(settings);\n    const ledger = JSON.parse(JSON.stringify(ledgerIn || {}));\n    const sent = [], failed = [], problems = [];\n    sends.forEach((s, i) => {\n      const r = results[i] || { ok: false, error: 'no result' };\n      const e = ledger[s.key] || { attempts: 0, start: s.start };\n      if (r.ok) { ledger[s.key] = { state: 'sent', at: nowMs, sid: r.sid || null, attempts: (e.attempts || 0) + 1, start: s.start }; sent.push({ id: s.id, name: s.name, to: s.to, window: s.window, sid: r.sid || null, text: s.text }); return; }\n      const attempts = (e.attempts || 0) + 1;\n      const permanent = r.permanent === true;\n      ledger[s.key] = permanent ? { state: 'blocked', why: r.why || 'rejected', at: nowMs, attempts, start: s.start, error: r.error } : { state: 'failed', at: nowMs, attempts, start: s.start, error: r.error };\n      failed.push({ id: s.id, name: s.name, window: s.window, attempts, error: r.error, permanent });\n      if (permanent || attempts >= c.max_attempts) problems.push({ id: s.id, name: s.name, window: s.window, kind: permanent ? 'rejected' : 'gave_up', text: `Reminder for ${s.name || s.id} (${s.window} window) did not send${permanent ? ' and will not be retried' : ' after ' + attempts + ' tries'}: ${r.error}. Call or text them yourself.` });\n    });\n    return { ledger: prune(ledger, nowMs), sent, failed, problems };\n  }\n\n  // Twilio result to ok / retryable / permanent. 201 with a sid is ok. 400s with known \"do not retry\" codes are permanent.\n  function twilioResult(res) {\n    const code = res && (res.statusCode !== undefined ? res.statusCode : res.status);\n    const body = res && res.body !== undefined ? res.body : res;\n    const b = typeof body === 'string' ? safeJson(body) : (body || {});\n    if ((code === 201 || code === 200) && b && b.sid) return { ok: true, sid: b.sid };\n    const ec = b && b.code;\n    const permanentCodes = [21211, 21610, 21614, 21408, 21612];\n    const msg = (b && b.message) ? String(b.message) : (res && res.error ? String(res.error.message || res.error) : 'HTTP ' + code);\n    return { ok: false, permanent: permanentCodes.includes(ec), why: ec === 21610 ? 'opted_out' : (ec ? 'twilio_' + ec : 'rejected'), error: (ec ? 'Twilio ' + ec + ': ' : '') + msg };\n  }\n  function safeJson(s) { try { return JSON.parse(s); } catch (e) { return {}; } }\n\n  // Keep the ledger small: drop entries for appointments that ended more than 3 days ago.\n  function prune(ledger, nowMs) {\n    for (const k of Object.keys(ledger)) if (ledger[k].start && nowMs - ledger[k].start > 3 * 24 * 60 * MIN) delete ledger[k];\n    return ledger;\n  }\n\n  // Demo appointments, relative to \"now\", so the demo always has something to show.\n  function demoAppointments(nowMs) {\n    const m = x => x * MIN, iso = ms => new Date(ms).toISOString();\n    return [\n      { id: 'demo-1', name: 'Maria Lopez', phone: '(555) 010-0111', start: iso(nowMs + m(23 * 60 + 40)), status: 'confirmed', created_at: iso(nowMs - m(3 * 1440)) },\n      { id: 'demo-2', name: 'Sam Carter', phone: '+15550100122', start: iso(nowMs + m(100)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-3', name: 'Priya Nair', phone: '555-010-0133', start: iso(nowMs + m(6 * 60)), status: 'confirmed', created_at: iso(nowMs - m(20)) },\n      { id: 'demo-4', name: 'Ben Ortiz', phone: '5550100144', start: iso(nowMs + m(50)), status: 'confirmed', created_at: iso(nowMs - m(2 * 1440)) },\n      { id: 'demo-5', name: 'Dana Wu', phone: '+15550100155', start: iso(nowMs + m(180)), status: 'cancelled', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-6', name: 'Lee Park', phone: '555-01', start: iso(nowMs + m(300)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-7', name: 'Omar Haddad', phone: '+15550100177', start: iso(nowMs + m(150)), status: 'confirmed', created_at: iso(nowMs - m(1440)), sms_ok: false },\n      { id: 'demo-8', name: 'Tess Brown', phone: '+15550100188', start: iso(nowMs + m(10)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-9', name: 'Kai Mensah', phone: '+15550100199', start: iso(nowMs + m(2 * 1440)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n    ];\n  }\n\n  return { DEFAULTS, cfg, parseTime, zonedToUtc, normPhone, rows, fromItems, when, inQuiet, normalize, plan, record, twilioResult, prune, messageText, demoAppointments, keyOf };\n})();\n\n// Demo mode: nine fake appointments, relative to now, so there is always something to show.\n// The demo clock is anchored on the first run (kept in workflow static data), so a second run sees the SAME appointments\n// and the once-only rule is visible. It re-anchors after 20 hours.\nconst j = $('Settings').first().json;\nconst sd = $getWorkflowStaticData('global');\nif (!sd.demo_epoch || j.now_ms < sd.demo_epoch || j.now_ms - sd.demo_epoch > 20 * 3600000) sd.demo_epoch = Math.floor(j.now_ms / 60000) * 60000;\nreturn AR.demoAppointments(sd.demo_epoch).map(a => ({ json: a }));\n"
+      }
+    },
+    {
+      "id": "7edd5021-b1b0-4fb1-b185-e59290345e3b",
+      "name": "Get Appointments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.settings.appointments_url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.settings.appointments_headers || {}) }}",
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "39c2a5ea-a7f2-496f-8083-0255f5830a6a",
+      "name": "Plan Reminders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Appointment reminder sweep rules (No BS AI). MIT license.\n// Shared by the n8n Code nodes, test_logic.js, and the demo page, so all three run the same code.\n// The one rule: each appointment gets each reminder at most once, even if you re-run, restart, reschedule, or a write fails.\nconst AR = (() => {\n  const MIN = 60000;\n  const DEFAULTS = {\n    business_name: 'Demo Plumbing',\n    timezone: 'America/New_York',\n    callback_phone: '(555) 010-0100',\n    windows: [{ key: '24h', minutes: 1440 }, { key: '2h', minutes: 120 }],\n    min_lead_minutes: 30,            // never text when the appointment is closer than this\n    quiet_start_hour: 21,            // no reminders from 9 PM ...\n    quiet_end_hour: 8,               // ... until 8 AM, business time. They wait, they are not dropped.\n    skip_windows_before_booking: true, // a window that opened before the booking was made is covered by the booking confirmation\n    skip_statuses: ['cancelled', 'canceled', 'no_show', 'noshow', 'completed', 'done', 'invalid'],\n    max_attempts: 3,\n    retry_after_minutes: 10,\n    max_per_run: 50,                 // a safety cap, so a bug cannot text everyone at once\n    opted_out: [],                   // E.164 numbers that replied STOP\n    map: { id: 'id', name: 'name', phone: 'phone', start: 'start', status: 'status', created: 'created_at', sms_ok: 'sms_ok' },\n  };\n\n  function cfg(s) {\n    const c = Object.assign({}, DEFAULTS, s || {});\n    c.map = Object.assign({}, DEFAULTS.map, (s && s.map) || {});\n    c.windows = (c.windows || DEFAULTS.windows).map(w => ({ key: String(w.key), minutes: Number(w.minutes) })).filter(w => w.minutes > 0).sort((a, b) => b.minutes - a.minutes);\n    return c;\n  }\n\n  // ---- time helpers (no libraries, Intl only) ----\n  function parts(ms, tz) {\n    const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'short' });\n    const o = {};\n    for (const p of f.formatToParts(new Date(ms))) o[p.type] = p.value;\n    return { y: +o.year, mo: +o.month, d: +o.day, h: +o.hour % 24, mi: +o.minute, s: +o.second, wd: o.weekday };\n  }\n  function offsetMs(ms, tz) { const p = parts(ms, tz); return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - Math.floor(ms / 1000) * 1000; }\n  // Local wall time in a zone to a real instant. Handles DST. In the spring-forward gap it lands one hour later, like most calendars.\n  function zonedToUtc(y, mo, d, h, mi, s, tz) {\n    const guess = Date.UTC(y, mo - 1, d, h, mi, s || 0);\n    let t = guess - offsetMs(guess, tz);\n    t = guess - offsetMs(t, tz);\n    return t;\n  }\n  // Accepts ISO with Z or offset, epoch ms or seconds, or a bare \"2026-12-14 14:30\" which means business time.\n  function parseTime(v, tz) {\n    if (v === null || v === undefined || v === '') return null;\n    if (typeof v === 'number' && isFinite(v)) return v > 1e12 ? v : (v > 1e9 ? v * 1000 : null);\n    const s = String(v).trim();\n    if (/^\\d{10,13}$/.test(s)) return parseTime(Number(s), tz);\n    const m = s.match(/^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?(?:\\.\\d+)?\\s*(Z|[+-]\\d{2}:?\\d{2})?$/i);\n    if (!m) return null;\n    const [, y, mo, d, h, mi, sec, z] = m;\n    if (+mo < 1 || +mo > 12 || +d < 1 || +d > 31 || +h > 23 || +mi > 59) return null;\n    if (z) { const t = Date.parse(`${y}-${mo}-${d}T${h}:${mi}:${sec || '00'}${/^z$/i.test(z) ? 'Z' : (z.length === 5 ? z.slice(0, 3) + ':' + z.slice(3) : z)}`); return isNaN(t) ? null : t; }\n    return zonedToUtc(+y, +mo, +d, +h, +mi, +(sec || 0), tz);\n  }\n  function normPhone(v) {\n    if (v === null || v === undefined) return null;\n    const raw = String(v).trim();\n    const digits = raw.replace(/\\D/g, '');\n    if (raw.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? '+' + digits : null;\n    if (digits.length === 10) return '+1' + digits;\n    if (digits.length === 11 && digits[0] === '1') return '+' + digits;\n    return null;\n  }\n  const WRAP = ['appointments', 'events', 'items', 'data', 'results', 'rows'];\n  // n8n's HTTP node turns a JSON array into one item per row. A list of exactly one row looks like a single object,\n  // and a wrapped payload {events:[...]} is also a single object. This tells them apart.\n  function fromItems(items) {\n    const list = (items || []).filter(x => x && typeof x === 'object' && Object.keys(x).length);\n    if (list.length === 1 && WRAP.some(k => Array.isArray(list[0][k]))) return list[0];\n    return list;\n  }\n  function getPath(o, path) { if (!path) return undefined; return String(path).split('.').reduce((a, k) => (a === null || a === undefined ? undefined : a[k]), o); }\n  function rows(payload) {\n    if (Array.isArray(payload)) return payload;\n    if (payload && typeof payload === 'object') for (const k of WRAP) if (Array.isArray(payload[k])) return payload[k];\n    return [];\n  }\n  function localDay(ms, tz) { const p = parts(ms, tz); return p.y * 10000 + p.mo * 100 + p.d; }\n  function when(startMs, nowMs, tz) {\n    const f = (o) => new Intl.DateTimeFormat('en-US', Object.assign({ timeZone: tz }, o)).format(new Date(startMs));\n    const t = f({ hour: 'numeric', minute: '2-digit' });\n    const dn = localDay(startMs, tz), tn = localDay(nowMs, tz);\n    if (dn === tn) return 'today at ' + t;\n    const np = parts(nowMs, tz), nx = new Date(Date.UTC(np.y, np.mo - 1, np.d + 1));\n    if (dn === nx.getUTCFullYear() * 10000 + (nx.getUTCMonth() + 1) * 100 + nx.getUTCDate()) return 'tomorrow at ' + t;\n    return f({ weekday: 'short', month: 'short', day: 'numeric' }) + ' at ' + t;\n  }\n  function inQuiet(nowMs, c) {\n    const h = parts(nowMs, c.timezone).h, a = c.quiet_start_hour, b = c.quiet_end_hour;\n    if (a === b) return false;\n    return a > b ? (h >= a || h < b) : (h >= a && h < b);\n  }\n\n  // ---- rules ----\n  function normalize(raw, c) {\n    const m = c.map;\n    const id = getPath(raw, m.id);\n    const start = parseTime(getPath(raw, m.start), c.timezone);\n    const createdRaw = getPath(raw, m.created);\n    const smsOk = getPath(raw, m.sms_ok);\n    return {\n      id: id === undefined || id === null || id === '' ? null : String(id),\n      name: String(getPath(raw, m.name) || '').trim(),\n      phone: normPhone(getPath(raw, m.phone)),\n      phone_raw: getPath(raw, m.phone),\n      startMs: start,\n      status: String(getPath(raw, m.status) || '').trim().toLowerCase(),\n      createdMs: createdRaw ? parseTime(createdRaw, c.timezone) : null,\n      sms_ok: !(smsOk === false || /^(false|no|0|stop)$/i.test(String(smsOk))),\n    };\n  }\n  const keyOf = (a, w) => `${a.id}|${a.startMs}|${w}`;\n\n  function messageText(a, c, nowMs) {\n    const first = (a.name.split(/\\s+/)[0] || 'there');\n    return `Hi ${first}, this is ${c.business_name}. Reminder: your appointment is ${when(a.startMs, nowMs, c.timezone)}. Need to change it? Call ${c.callback_phone}. Reply STOP to opt out.`;\n  }\n\n  // plan(): decide what to send now. Pure. Returns the sends, the skips, and the new ledger with sends CLAIMED before anything is sent.\n  function plan(payload, ledgerIn, settings, nowMs) {\n    const c = cfg(settings);\n    const ledger = JSON.parse(JSON.stringify(ledgerIn || {}));\n    const out = { sends: [], skipped: [], waiting: 0, problems: [], quiet: false, counts: {} };\n    const list = rows(payload);\n    const quiet = inQuiet(nowMs, c);\n    out.quiet = quiet;\n    const optedOut = new Set((c.opted_out || []).map(normPhone).filter(Boolean));\n    const seen = new Set();\n    for (const raw of list) {\n      const a = normalize(raw, c);\n      const label = a.id || '(no id)';\n      const skip = (reason, extra) => out.skipped.push(Object.assign({ id: label, name: a.name, reason }, extra || {}));\n      if (!a.id) { skip('bad_data', { detail: 'no id' }); continue; }\n      if (a.startMs === null) { skip('bad_data', { detail: 'start time not understood' }); continue; }\n      const dupe = a.id + '|' + a.startMs;\n      if (seen.has(dupe)) { skip('duplicate_row'); continue; }\n      seen.add(dupe);\n      if (c.skip_statuses.includes(a.status)) { skip('status_' + a.status); continue; }\n      if (a.startMs - nowMs < c.min_lead_minutes * MIN) { skip(a.startMs <= nowMs ? 'already_started' : 'too_late'); continue; }\n      // windows that have opened (and are not covered by the booking itself)\n      const open = c.windows.filter(w => nowMs >= a.startMs - w.minutes * MIN);\n      const usable = open.filter(w => !(c.skip_windows_before_booking && a.createdMs && a.startMs - w.minutes * MIN < a.createdMs));\n      if (!usable.length) { out.waiting++; continue; }\n      const w = usable[usable.length - 1]; // the closest window to the appointment. One reminder, never a pile of them.\n      const key = keyOf(a, w.key);\n      const e = ledger[key];\n      if (e && e.state === 'sent') { skip('already_reminded', { window: w.key, sid: e.sid || null }); continue; }\n      if (e && e.state === 'claimed') {\n        // A claim with no result: the send may or may not have gone out. Never guess. A person checks the Twilio log.\n        if (!e.flagged) { e.flagged = true; out.problems.push({ id: a.id, name: a.name, window: w.key, kind: 'unknown_outcome', text: `Reminder for ${a.name || a.id} (${w.key} window) was started but no result was recorded. It may or may not have sent. It will NOT be sent again on its own. Check the text log, then ask for a resend if needed.` }); }\n        skip('unknown_outcome', { window: w.key }); continue;\n      }\n      if (e && e.state === 'failed') {\n        if (e.attempts >= c.max_attempts) { skip('gave_up', { window: w.key, attempts: e.attempts }); continue; }\n        if (nowMs - e.at < c.retry_after_minutes * MIN) { skip('retry_later', { window: w.key }); continue; }\n      }\n      if (e && e.state === 'blocked') { skip('blocked_' + (e.why || 'unknown'), { window: w.key }); continue; }\n      if (!a.sms_ok || (a.phone && optedOut.has(a.phone))) { skip('opted_out', { window: w.key }); continue; }\n      if (!a.phone) { skip('bad_phone', { window: w.key, detail: String(a.phone_raw || '') }); continue; }\n      if (quiet) { skip('quiet_hours', { window: w.key }); continue; }\n      if (out.sends.length >= c.max_per_run) { skip('run_cap', { window: w.key }); continue; }\n      const attempts = e && e.state === 'failed' ? e.attempts : 0;\n      ledger[key] = { state: 'claimed', at: nowMs, attempts, start: a.startMs };\n      out.sends.push({ key, id: a.id, name: a.name, to: a.phone, window: w.key, start: a.startMs, text: messageText(a, c, nowMs) });\n    }\n    out.counts = { read: list.length, to_send: out.sends.length, skipped: out.skipped.length, waiting: out.waiting };\n    return { plan: out, ledger: prune(ledger, nowMs) };\n  }\n\n  // record(): put the send results in the ledger. results[i] is the result for sends[i].\n  function record(sends, results, ledgerIn, settings, nowMs) {\n    const c = cfg(settings);\n    const ledger = JSON.parse(JSON.stringify(ledgerIn || {}));\n    const sent = [], failed = [], problems = [];\n    sends.forEach((s, i) => {\n      const r = results[i] || { ok: false, error: 'no result' };\n      const e = ledger[s.key] || { attempts: 0, start: s.start };\n      if (r.ok) { ledger[s.key] = { state: 'sent', at: nowMs, sid: r.sid || null, attempts: (e.attempts || 0) + 1, start: s.start }; sent.push({ id: s.id, name: s.name, to: s.to, window: s.window, sid: r.sid || null, text: s.text }); return; }\n      const attempts = (e.attempts || 0) + 1;\n      const permanent = r.permanent === true;\n      ledger[s.key] = permanent ? { state: 'blocked', why: r.why || 'rejected', at: nowMs, attempts, start: s.start, error: r.error } : { state: 'failed', at: nowMs, attempts, start: s.start, error: r.error };\n      failed.push({ id: s.id, name: s.name, window: s.window, attempts, error: r.error, permanent });\n      if (permanent || attempts >= c.max_attempts) problems.push({ id: s.id, name: s.name, window: s.window, kind: permanent ? 'rejected' : 'gave_up', text: `Reminder for ${s.name || s.id} (${s.window} window) did not send${permanent ? ' and will not be retried' : ' after ' + attempts + ' tries'}: ${r.error}. Call or text them yourself.` });\n    });\n    return { ledger: prune(ledger, nowMs), sent, failed, problems };\n  }\n\n  // Twilio result to ok / retryable / permanent. 201 with a sid is ok. 400s with known \"do not retry\" codes are permanent.\n  function twilioResult(res) {\n    const code = res && (res.statusCode !== undefined ? res.statusCode : res.status);\n    const body = res && res.body !== undefined ? res.body : res;\n    const b = typeof body === 'string' ? safeJson(body) : (body || {});\n    if ((code === 201 || code === 200) && b && b.sid) return { ok: true, sid: b.sid };\n    const ec = b && b.code;\n    const permanentCodes = [21211, 21610, 21614, 21408, 21612];\n    const msg = (b && b.message) ? String(b.message) : (res && res.error ? String(res.error.message || res.error) : 'HTTP ' + code);\n    return { ok: false, permanent: permanentCodes.includes(ec), why: ec === 21610 ? 'opted_out' : (ec ? 'twilio_' + ec : 'rejected'), error: (ec ? 'Twilio ' + ec + ': ' : '') + msg };\n  }\n  function safeJson(s) { try { return JSON.parse(s); } catch (e) { return {}; } }\n\n  // Keep the ledger small: drop entries for appointments that ended more than 3 days ago.\n  function prune(ledger, nowMs) {\n    for (const k of Object.keys(ledger)) if (ledger[k].start && nowMs - ledger[k].start > 3 * 24 * 60 * MIN) delete ledger[k];\n    return ledger;\n  }\n\n  // Demo appointments, relative to \"now\", so the demo always has something to show.\n  function demoAppointments(nowMs) {\n    const m = x => x * MIN, iso = ms => new Date(ms).toISOString();\n    return [\n      { id: 'demo-1', name: 'Maria Lopez', phone: '(555) 010-0111', start: iso(nowMs + m(23 * 60 + 40)), status: 'confirmed', created_at: iso(nowMs - m(3 * 1440)) },\n      { id: 'demo-2', name: 'Sam Carter', phone: '+15550100122', start: iso(nowMs + m(100)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-3', name: 'Priya Nair', phone: '555-010-0133', start: iso(nowMs + m(6 * 60)), status: 'confirmed', created_at: iso(nowMs - m(20)) },\n      { id: 'demo-4', name: 'Ben Ortiz', phone: '5550100144', start: iso(nowMs + m(50)), status: 'confirmed', created_at: iso(nowMs - m(2 * 1440)) },\n      { id: 'demo-5', name: 'Dana Wu', phone: '+15550100155', start: iso(nowMs + m(180)), status: 'cancelled', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-6', name: 'Lee Park', phone: '555-01', start: iso(nowMs + m(300)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-7', name: 'Omar Haddad', phone: '+15550100177', start: iso(nowMs + m(150)), status: 'confirmed', created_at: iso(nowMs - m(1440)), sms_ok: false },\n      { id: 'demo-8', name: 'Tess Brown', phone: '+15550100188', start: iso(nowMs + m(10)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-9', name: 'Kai Mensah', phone: '+15550100199', start: iso(nowMs + m(2 * 1440)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n    ];\n  }\n\n  return { DEFAULTS, cfg, parseTime, zonedToUtc, normPhone, rows, fromItems, when, inQuiet, normalize, plan, record, twilioResult, prune, messageText, demoAppointments, keyOf };\n})();\n\n// Decide who gets a text now. Each send is CLAIMED in the ledger before anything is sent.\nconst j = $('Settings').first().json;\nconst items = $input.all().map(i => i.json).filter(x => x && Object.keys(x).length);\nconst failedRead = items.length === 1 && items[0].error && !AR.rows(items[0]).length;\nconst payload = AR.fromItems(items);\nconst sd = $getWorkflowStaticData('global');\nconst r = AR.plan(failedRead ? [] : payload, sd.ledger, j.settings, j.now_ms);\nif (!j.dry) sd.ledger = r.ledger;\nconst problems = r.plan.problems.slice();\nif (failedRead) problems.push({ kind: 'source_error', text: 'Could not read the appointment list: ' + String((items[0].error && items[0].error.message) || items[0].error).slice(0, 200) + '. No reminders went out this sweep.' });\nreturn [{ json: { plan: r.plan, problems, dry: j.dry, asked: j.asked, now_ms: j.now_ms, to_send: j.dry ? 0 : r.plan.sends.length } }];\n"
+      }
+    },
+    {
+      "id": "0184de7a-780c-4d94-8b6b-a8eb602a33f1",
+      "name": "Anything to Send?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "e00faf17-c343-4e61-8eec-20f1b71c6273",
+              "leftValue": "={{ $json.to_send > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "49c31be7-46bf-45d0-81a8-e17c398ed063",
+      "name": "Prepare Texts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// One item per text, in the same order as the plan. The result of item N is matched back to send N.\nconst p = $('Plan Reminders').first().json;\nconst j = $('Settings').first().json;\nreturn p.plan.sends.map(s => ({ json: { To: s.to, From: j.settings.from_number, Body: s.text, key: s.key } }));\n"
+      }
+    },
+    {
+      "id": "0c60e236-357d-4ca8-b50e-e1e08ddaeb5c",
+      "name": "Demo Mode? (send)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "f227fdd6-4101-4872-8ade-f118fc4cd10b",
+              "leftValue": "={{ $('Settings').first().json.settings.demo_mode === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "89c82450-aa0e-442f-9964-e930c073115a",
+      "name": "Demo Send",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        120
+      ],
+      "parameters": {
+        "jsCode": "// Demo mode: pretend Twilio said 201 with a message id. Nothing is sent anywhere.\nreturn $input.all().map((it, i) => ({ json: { statusCode: 201, body: { sid: 'SMdemo' + String(i + 1).padStart(4, '0'), status: 'queued', to: it.json.To } } }));\n"
+      }
+    },
+    {
+      "id": "4f254181-f33d-4d83-a8ed-115b8bd49880",
+      "name": "Twilio: Send Text",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.twilio.com/2010-04-01/Accounts/{{ $('Settings').first().json.settings.twilio_account_sid }}/Messages.json",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "twilioApi",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "specifyBody": "keypair",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "To",
+              "value": "={{ $json.To }}"
+            },
+            {
+              "name": "From",
+              "value": "={{ $json.From }}"
+            },
+            {
+              "name": "Body",
+              "value": "={{ $json.Body }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "eba01f94-b904-4068-a49c-8400bfa587d3",
+      "name": "Record Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Appointment reminder sweep rules (No BS AI). MIT license.\n// Shared by the n8n Code nodes, test_logic.js, and the demo page, so all three run the same code.\n// The one rule: each appointment gets each reminder at most once, even if you re-run, restart, reschedule, or a write fails.\nconst AR = (() => {\n  const MIN = 60000;\n  const DEFAULTS = {\n    business_name: 'Demo Plumbing',\n    timezone: 'America/New_York',\n    callback_phone: '(555) 010-0100',\n    windows: [{ key: '24h', minutes: 1440 }, { key: '2h', minutes: 120 }],\n    min_lead_minutes: 30,            // never text when the appointment is closer than this\n    quiet_start_hour: 21,            // no reminders from 9 PM ...\n    quiet_end_hour: 8,               // ... until 8 AM, business time. They wait, they are not dropped.\n    skip_windows_before_booking: true, // a window that opened before the booking was made is covered by the booking confirmation\n    skip_statuses: ['cancelled', 'canceled', 'no_show', 'noshow', 'completed', 'done', 'invalid'],\n    max_attempts: 3,\n    retry_after_minutes: 10,\n    max_per_run: 50,                 // a safety cap, so a bug cannot text everyone at once\n    opted_out: [],                   // E.164 numbers that replied STOP\n    map: { id: 'id', name: 'name', phone: 'phone', start: 'start', status: 'status', created: 'created_at', sms_ok: 'sms_ok' },\n  };\n\n  function cfg(s) {\n    const c = Object.assign({}, DEFAULTS, s || {});\n    c.map = Object.assign({}, DEFAULTS.map, (s && s.map) || {});\n    c.windows = (c.windows || DEFAULTS.windows).map(w => ({ key: String(w.key), minutes: Number(w.minutes) })).filter(w => w.minutes > 0).sort((a, b) => b.minutes - a.minutes);\n    return c;\n  }\n\n  // ---- time helpers (no libraries, Intl only) ----\n  function parts(ms, tz) {\n    const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', weekday: 'short' });\n    const o = {};\n    for (const p of f.formatToParts(new Date(ms))) o[p.type] = p.value;\n    return { y: +o.year, mo: +o.month, d: +o.day, h: +o.hour % 24, mi: +o.minute, s: +o.second, wd: o.weekday };\n  }\n  function offsetMs(ms, tz) { const p = parts(ms, tz); return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) - Math.floor(ms / 1000) * 1000; }\n  // Local wall time in a zone to a real instant. Handles DST. In the spring-forward gap it lands one hour later, like most calendars.\n  function zonedToUtc(y, mo, d, h, mi, s, tz) {\n    const guess = Date.UTC(y, mo - 1, d, h, mi, s || 0);\n    let t = guess - offsetMs(guess, tz);\n    t = guess - offsetMs(t, tz);\n    return t;\n  }\n  // Accepts ISO with Z or offset, epoch ms or seconds, or a bare \"2026-12-14 14:30\" which means business time.\n  function parseTime(v, tz) {\n    if (v === null || v === undefined || v === '') return null;\n    if (typeof v === 'number' && isFinite(v)) return v > 1e12 ? v : (v > 1e9 ? v * 1000 : null);\n    const s = String(v).trim();\n    if (/^\\d{10,13}$/.test(s)) return parseTime(Number(s), tz);\n    const m = s.match(/^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?(?:\\.\\d+)?\\s*(Z|[+-]\\d{2}:?\\d{2})?$/i);\n    if (!m) return null;\n    const [, y, mo, d, h, mi, sec, z] = m;\n    if (+mo < 1 || +mo > 12 || +d < 1 || +d > 31 || +h > 23 || +mi > 59) return null;\n    if (z) { const t = Date.parse(`${y}-${mo}-${d}T${h}:${mi}:${sec || '00'}${/^z$/i.test(z) ? 'Z' : (z.length === 5 ? z.slice(0, 3) + ':' + z.slice(3) : z)}`); return isNaN(t) ? null : t; }\n    return zonedToUtc(+y, +mo, +d, +h, +mi, +(sec || 0), tz);\n  }\n  function normPhone(v) {\n    if (v === null || v === undefined) return null;\n    const raw = String(v).trim();\n    const digits = raw.replace(/\\D/g, '');\n    if (raw.startsWith('+')) return digits.length >= 8 && digits.length <= 15 ? '+' + digits : null;\n    if (digits.length === 10) return '+1' + digits;\n    if (digits.length === 11 && digits[0] === '1') return '+' + digits;\n    return null;\n  }\n  const WRAP = ['appointments', 'events', 'items', 'data', 'results', 'rows'];\n  // n8n's HTTP node turns a JSON array into one item per row. A list of exactly one row looks like a single object,\n  // and a wrapped payload {events:[...]} is also a single object. This tells them apart.\n  function fromItems(items) {\n    const list = (items || []).filter(x => x && typeof x === 'object' && Object.keys(x).length);\n    if (list.length === 1 && WRAP.some(k => Array.isArray(list[0][k]))) return list[0];\n    return list;\n  }\n  function getPath(o, path) { if (!path) return undefined; return String(path).split('.').reduce((a, k) => (a === null || a === undefined ? undefined : a[k]), o); }\n  function rows(payload) {\n    if (Array.isArray(payload)) return payload;\n    if (payload && typeof payload === 'object') for (const k of WRAP) if (Array.isArray(payload[k])) return payload[k];\n    return [];\n  }\n  function localDay(ms, tz) { const p = parts(ms, tz); return p.y * 10000 + p.mo * 100 + p.d; }\n  function when(startMs, nowMs, tz) {\n    const f = (o) => new Intl.DateTimeFormat('en-US', Object.assign({ timeZone: tz }, o)).format(new Date(startMs));\n    const t = f({ hour: 'numeric', minute: '2-digit' });\n    const dn = localDay(startMs, tz), tn = localDay(nowMs, tz);\n    if (dn === tn) return 'today at ' + t;\n    const np = parts(nowMs, tz), nx = new Date(Date.UTC(np.y, np.mo - 1, np.d + 1));\n    if (dn === nx.getUTCFullYear() * 10000 + (nx.getUTCMonth() + 1) * 100 + nx.getUTCDate()) return 'tomorrow at ' + t;\n    return f({ weekday: 'short', month: 'short', day: 'numeric' }) + ' at ' + t;\n  }\n  function inQuiet(nowMs, c) {\n    const h = parts(nowMs, c.timezone).h, a = c.quiet_start_hour, b = c.quiet_end_hour;\n    if (a === b) return false;\n    return a > b ? (h >= a || h < b) : (h >= a && h < b);\n  }\n\n  // ---- rules ----\n  function normalize(raw, c) {\n    const m = c.map;\n    const id = getPath(raw, m.id);\n    const start = parseTime(getPath(raw, m.start), c.timezone);\n    const createdRaw = getPath(raw, m.created);\n    const smsOk = getPath(raw, m.sms_ok);\n    return {\n      id: id === undefined || id === null || id === '' ? null : String(id),\n      name: String(getPath(raw, m.name) || '').trim(),\n      phone: normPhone(getPath(raw, m.phone)),\n      phone_raw: getPath(raw, m.phone),\n      startMs: start,\n      status: String(getPath(raw, m.status) || '').trim().toLowerCase(),\n      createdMs: createdRaw ? parseTime(createdRaw, c.timezone) : null,\n      sms_ok: !(smsOk === false || /^(false|no|0|stop)$/i.test(String(smsOk))),\n    };\n  }\n  const keyOf = (a, w) => `${a.id}|${a.startMs}|${w}`;\n\n  function messageText(a, c, nowMs) {\n    const first = (a.name.split(/\\s+/)[0] || 'there');\n    return `Hi ${first}, this is ${c.business_name}. Reminder: your appointment is ${when(a.startMs, nowMs, c.timezone)}. Need to change it? Call ${c.callback_phone}. Reply STOP to opt out.`;\n  }\n\n  // plan(): decide what to send now. Pure. Returns the sends, the skips, and the new ledger with sends CLAIMED before anything is sent.\n  function plan(payload, ledgerIn, settings, nowMs) {\n    const c = cfg(settings);\n    const ledger = JSON.parse(JSON.stringify(ledgerIn || {}));\n    const out = { sends: [], skipped: [], waiting: 0, problems: [], quiet: false, counts: {} };\n    const list = rows(payload);\n    const quiet = inQuiet(nowMs, c);\n    out.quiet = quiet;\n    const optedOut = new Set((c.opted_out || []).map(normPhone).filter(Boolean));\n    const seen = new Set();\n    for (const raw of list) {\n      const a = normalize(raw, c);\n      const label = a.id || '(no id)';\n      const skip = (reason, extra) => out.skipped.push(Object.assign({ id: label, name: a.name, reason }, extra || {}));\n      if (!a.id) { skip('bad_data', { detail: 'no id' }); continue; }\n      if (a.startMs === null) { skip('bad_data', { detail: 'start time not understood' }); continue; }\n      const dupe = a.id + '|' + a.startMs;\n      if (seen.has(dupe)) { skip('duplicate_row'); continue; }\n      seen.add(dupe);\n      if (c.skip_statuses.includes(a.status)) { skip('status_' + a.status); continue; }\n      if (a.startMs - nowMs < c.min_lead_minutes * MIN) { skip(a.startMs <= nowMs ? 'already_started' : 'too_late'); continue; }\n      // windows that have opened (and are not covered by the booking itself)\n      const open = c.windows.filter(w => nowMs >= a.startMs - w.minutes * MIN);\n      const usable = open.filter(w => !(c.skip_windows_before_booking && a.createdMs && a.startMs - w.minutes * MIN < a.createdMs));\n      if (!usable.length) { out.waiting++; continue; }\n      const w = usable[usable.length - 1]; // the closest window to the appointment. One reminder, never a pile of them.\n      const key = keyOf(a, w.key);\n      const e = ledger[key];\n      if (e && e.state === 'sent') { skip('already_reminded', { window: w.key, sid: e.sid || null }); continue; }\n      if (e && e.state === 'claimed') {\n        // A claim with no result: the send may or may not have gone out. Never guess. A person checks the Twilio log.\n        if (!e.flagged) { e.flagged = true; out.problems.push({ id: a.id, name: a.name, window: w.key, kind: 'unknown_outcome', text: `Reminder for ${a.name || a.id} (${w.key} window) was started but no result was recorded. It may or may not have sent. It will NOT be sent again on its own. Check the text log, then ask for a resend if needed.` }); }\n        skip('unknown_outcome', { window: w.key }); continue;\n      }\n      if (e && e.state === 'failed') {\n        if (e.attempts >= c.max_attempts) { skip('gave_up', { window: w.key, attempts: e.attempts }); continue; }\n        if (nowMs - e.at < c.retry_after_minutes * MIN) { skip('retry_later', { window: w.key }); continue; }\n      }\n      if (e && e.state === 'blocked') { skip('blocked_' + (e.why || 'unknown'), { window: w.key }); continue; }\n      if (!a.sms_ok || (a.phone && optedOut.has(a.phone))) { skip('opted_out', { window: w.key }); continue; }\n      if (!a.phone) { skip('bad_phone', { window: w.key, detail: String(a.phone_raw || '') }); continue; }\n      if (quiet) { skip('quiet_hours', { window: w.key }); continue; }\n      if (out.sends.length >= c.max_per_run) { skip('run_cap', { window: w.key }); continue; }\n      const attempts = e && e.state === 'failed' ? e.attempts : 0;\n      ledger[key] = { state: 'claimed', at: nowMs, attempts, start: a.startMs };\n      out.sends.push({ key, id: a.id, name: a.name, to: a.phone, window: w.key, start: a.startMs, text: messageText(a, c, nowMs) });\n    }\n    out.counts = { read: list.length, to_send: out.sends.length, skipped: out.skipped.length, waiting: out.waiting };\n    return { plan: out, ledger: prune(ledger, nowMs) };\n  }\n\n  // record(): put the send results in the ledger. results[i] is the result for sends[i].\n  function record(sends, results, ledgerIn, settings, nowMs) {\n    const c = cfg(settings);\n    const ledger = JSON.parse(JSON.stringify(ledgerIn || {}));\n    const sent = [], failed = [], problems = [];\n    sends.forEach((s, i) => {\n      const r = results[i] || { ok: false, error: 'no result' };\n      const e = ledger[s.key] || { attempts: 0, start: s.start };\n      if (r.ok) { ledger[s.key] = { state: 'sent', at: nowMs, sid: r.sid || null, attempts: (e.attempts || 0) + 1, start: s.start }; sent.push({ id: s.id, name: s.name, to: s.to, window: s.window, sid: r.sid || null, text: s.text }); return; }\n      const attempts = (e.attempts || 0) + 1;\n      const permanent = r.permanent === true;\n      ledger[s.key] = permanent ? { state: 'blocked', why: r.why || 'rejected', at: nowMs, attempts, start: s.start, error: r.error } : { state: 'failed', at: nowMs, attempts, start: s.start, error: r.error };\n      failed.push({ id: s.id, name: s.name, window: s.window, attempts, error: r.error, permanent });\n      if (permanent || attempts >= c.max_attempts) problems.push({ id: s.id, name: s.name, window: s.window, kind: permanent ? 'rejected' : 'gave_up', text: `Reminder for ${s.name || s.id} (${s.window} window) did not send${permanent ? ' and will not be retried' : ' after ' + attempts + ' tries'}: ${r.error}. Call or text them yourself.` });\n    });\n    return { ledger: prune(ledger, nowMs), sent, failed, problems };\n  }\n\n  // Twilio result to ok / retryable / permanent. 201 with a sid is ok. 400s with known \"do not retry\" codes are permanent.\n  function twilioResult(res) {\n    const code = res && (res.statusCode !== undefined ? res.statusCode : res.status);\n    const body = res && res.body !== undefined ? res.body : res;\n    const b = typeof body === 'string' ? safeJson(body) : (body || {});\n    if ((code === 201 || code === 200) && b && b.sid) return { ok: true, sid: b.sid };\n    const ec = b && b.code;\n    const permanentCodes = [21211, 21610, 21614, 21408, 21612];\n    const msg = (b && b.message) ? String(b.message) : (res && res.error ? String(res.error.message || res.error) : 'HTTP ' + code);\n    return { ok: false, permanent: permanentCodes.includes(ec), why: ec === 21610 ? 'opted_out' : (ec ? 'twilio_' + ec : 'rejected'), error: (ec ? 'Twilio ' + ec + ': ' : '') + msg };\n  }\n  function safeJson(s) { try { return JSON.parse(s); } catch (e) { return {}; } }\n\n  // Keep the ledger small: drop entries for appointments that ended more than 3 days ago.\n  function prune(ledger, nowMs) {\n    for (const k of Object.keys(ledger)) if (ledger[k].start && nowMs - ledger[k].start > 3 * 24 * 60 * MIN) delete ledger[k];\n    return ledger;\n  }\n\n  // Demo appointments, relative to \"now\", so the demo always has something to show.\n  function demoAppointments(nowMs) {\n    const m = x => x * MIN, iso = ms => new Date(ms).toISOString();\n    return [\n      { id: 'demo-1', name: 'Maria Lopez', phone: '(555) 010-0111', start: iso(nowMs + m(23 * 60 + 40)), status: 'confirmed', created_at: iso(nowMs - m(3 * 1440)) },\n      { id: 'demo-2', name: 'Sam Carter', phone: '+15550100122', start: iso(nowMs + m(100)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-3', name: 'Priya Nair', phone: '555-010-0133', start: iso(nowMs + m(6 * 60)), status: 'confirmed', created_at: iso(nowMs - m(20)) },\n      { id: 'demo-4', name: 'Ben Ortiz', phone: '5550100144', start: iso(nowMs + m(50)), status: 'confirmed', created_at: iso(nowMs - m(2 * 1440)) },\n      { id: 'demo-5', name: 'Dana Wu', phone: '+15550100155', start: iso(nowMs + m(180)), status: 'cancelled', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-6', name: 'Lee Park', phone: '555-01', start: iso(nowMs + m(300)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-7', name: 'Omar Haddad', phone: '+15550100177', start: iso(nowMs + m(150)), status: 'confirmed', created_at: iso(nowMs - m(1440)), sms_ok: false },\n      { id: 'demo-8', name: 'Tess Brown', phone: '+15550100188', start: iso(nowMs + m(10)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n      { id: 'demo-9', name: 'Kai Mensah', phone: '+15550100199', start: iso(nowMs + m(2 * 1440)), status: 'confirmed', created_at: iso(nowMs - m(1440)) },\n    ];\n  }\n\n  return { DEFAULTS, cfg, parseTime, zonedToUtc, normPhone, rows, fromItems, when, inQuiet, normalize, plan, record, twilioResult, prune, messageText, demoAppointments, keyOf };\n})();\n\n// Write each result into the ledger, build the report.\nconst j = $('Settings').first().json;\nconst p = $('Plan Reminders').first().json;\nlet results = [];\nif (p.to_send > 0) {\n  const src = $('Demo Send').isExecuted ? 'Demo Send' : 'Twilio: Send Text';\n  results = $(src).all().map(i => AR.twilioResult(i.json));\n}\nconst sd = $getWorkflowStaticData('global');\nconst rec = AR.record(p.plan.sends, results, sd.ledger, j.settings, j.now_ms);\nif (!p.dry) sd.ledger = rec.ledger;\nconst problems = p.problems.concat(rec.problems);\nconst summary = {};\nfor (const s of p.plan.skipped) summary[s.reason] = (summary[s.reason] || 0) + 1;\nreturn [{ json: {\n  ran_at: new Date(j.now_ms).toISOString(), dry_run: !!p.dry, demo_mode: !!j.settings.demo_mode, quiet_hours_now: p.plan.quiet,\n  counts: { read: p.plan.counts.read, sent: rec.sent.length, failed: rec.failed.length, skipped: p.plan.skipped.length, waiting: p.plan.waiting, would_send: p.dry ? p.plan.sends.length : undefined },\n  sent: rec.sent, failed: rec.failed, would_send: p.dry ? p.plan.sends : undefined, skipped: p.plan.skipped, skipped_by_reason: summary, problems,\n  alert_text: problems.map(x => x.text).join('\\n'),\n} }];\n"
+      }
+    },
+    {
+      "id": "435e1ba4-bde1-476a-99dc-3c0430829ba5",
+      "name": "Run Now Asked?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "89000f19-cce6-44d9-a451-26f294cd26cb",
+              "leftValue": "={{ $('Settings').first().json.asked === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b2256be1-3a97-4548-9b2c-fbc5b85f7d03",
+      "name": "Reply: Sweep Report",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2640,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "975196c0-4fa7-4568-811d-b372bba38b6d",
+      "name": "Problems?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "eaa760e4-0588-4d48-96f5-4bf38de82861",
+              "leftValue": "={{ !!$json.alert_text }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "bb880385-63d8-40da-b23e-d1c42d81e6f8",
+      "name": "Alert URL Set?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "1bdf01bb-5d56-43c7-966b-1cdfea9b129f",
+              "leftValue": "={{ !!$('Settings').first().json.settings.alert_webhook_url }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d0103a7e-e39c-4f5f-8a5e-0d364402a8be",
+      "name": "Send Alert (Slack, Discord, any URL)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2880,
+        360
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Settings').first().json.settings.alert_webhook_url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.alert_text, content: $json.alert_text }) }}",
+        "options": {}
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "5ae4640a-59e2-4131-9cf0-3dd1f6dbea24",
+      "name": "Your Alert Goes Here",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2880,
+        520
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "e0220a86-0e1d-4ffe-b229-5b79d41e84f2",
+      "name": "Read Me",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -330
+      ],
+      "parameters": {
+        "content": "## Appointment reminder sweep (No BS AI)\nEach appointment gets each reminder at most once. Not twice after a re-run. Not stale after a reschedule. Not lost when the write fails.\n\n**Every 15 Minutes / Run Now**: reads your appointments, finds who is inside a window (24h and 2h by default), claims each reminder BEFORE sending, sends, then records the result.\nNo Wait nodes. Nothing to lose on a restart: the next sweep just looks at the clock.\nRun Now?dry=1 shows what would be sent and sends nothing.\n\nSetup: 1) Edit Settings (business, timezone, appointments_url, field map). 2) Add a Twilio credential to Twilio: Send Text. 3) Set demo_mode false. 4) Publish.\nProblems (a send that failed for good, an unknown outcome) go to alert_webhook_url and to Your Alert Goes Here. Not over SMS.\nWant it set up on your number? DM SETUP to @nobsaiHQ on X\n",
+        "height": 420,
+        "width": 760
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Now": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Demo Mode?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Demo Mode?": {
+      "main": [
+        [
+          {
+            "node": "Demo Appointments",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get Appointments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Demo Appointments": {
+      "main": [
+        [
+          {
+            "node": "Plan Reminders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Appointments": {
+      "main": [
+        [
+          {
+            "node": "Plan Reminders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Reminders": {
+      "main": [
+        [
+          {
+            "node": "Anything to Send?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything to Send?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Texts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Texts": {
+      "main": [
+        [
+          {
+            "node": "Demo Mode? (send)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Demo Mode? (send)": {
+      "main": [
+        [
+          {
+            "node": "Demo Send",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Twilio: Send Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Demo Send": {
+      "main": [
+        [
+          {
+            "node": "Record Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Twilio: Send Text": {
+      "main": [
+        [
+          {
+            "node": "Record Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Results": {
+      "main": [
+        [
+          {
+            "node": "Run Now Asked?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Problems?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Now Asked?": {
+      "main": [
+        [
+          {
+            "node": "Reply: Sweep Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Problems?": {
+      "main": [
+        [
+          {
+            "node": "Alert URL Set?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Your Alert Goes Here",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert URL Set?": {
+      "main": [
+        [
+          {
+            "node": "Send Alert (Slack, Discord, any URL)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "builtBy": "No BS AI"
+  },
+  "tags": []
+}
